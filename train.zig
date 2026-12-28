@@ -9,7 +9,7 @@
 //!   03. Unicode 分类与 Tokenizer 加载
 //!   04. 模型配置与线程池
 //!   05. GEMM 数值内核
-//!   06. 模型存储：Layout / LoraState / Model / Cache / GradWork
+//!   06. 模型存储：ModelView / LoraView / Model / Lora / Cache（含反向梯度缓冲）
 //!   07. 模型算子：LoRA 线性层、RMSNorm、RoPE、注意力、MoE
 //!   08. 模型前向、反向与 CE 损失
 //!   09. 优化器：梯度裁剪、AdamW
@@ -41,6 +41,8 @@
 //!   * 所有数据都是行主序 float32 数组；权重按 PyTorch 布局 [out_dim, in_dim] 存储
 //!   * 前向/反向均为手写实现（无自动微分）
 //!   * 损失函数通常把 cache.logits 原地改写成 dLogits，再交给 backwardModel
+//!   * 前向激活和激活梯度都在 Cache 中：前向值按层保存，激活梯度全局复用
+//!   * 训练需要的激活比推理多（反向要读），q_rope/k_rope/attn_p/ln1/ln2/act 等通过重算节省内存
 //!   * 各模式默认值与 ../minimind/minimind 对应脚本保持一致
 //!   * tokenizer 从 model/tokenizer.json 加载；tokenizer 训练模式可生成新的 tokenizer.json
 //!
@@ -1452,13 +1454,17 @@ fn gemmTN(pool: *Pool, c: []f32, a: []const f32, x: []const f32, Nrows: usize, K
 }
 
 // ============================================================================
-// 06. 模型存储：Layout / LoraState / Model / Cache / GradWork
+// 06. 模型存储：ModelView / LoraView / Model / Lora / Cache
 // ============================================================================
 
 const MlpViews = struct {
     gate: []f32,
     up: []f32,
     down: []f32,
+
+    fn empty() MlpViews {
+        return .{ .gate = &.{}, .up = &.{}, .down = &.{} };
+    }
 };
 
 const LayerViews = struct {
@@ -1475,14 +1481,32 @@ const LayerViews = struct {
     down: []f32, // dense MLP: [hidden, inter]（MoE 模式下为空）
     router: []f32, // MoE gate: [num_experts, hidden]（dense 模式下为空）
     experts: []MlpViews, // MoE experts（dense 模式下为空）
+
+    fn empty() LayerViews {
+        return .{
+            .q = &.{},
+            .k = &.{},
+            .v = &.{},
+            .o = &.{},
+            .q_norm = &.{},
+            .k_norm = &.{},
+            .in_ln = &.{},
+            .post_ln = &.{},
+            .gate = &.{},
+            .up = &.{},
+            .down = &.{},
+            .router = &.{},
+            .experts = &.{},
+        };
+    }
 };
 
-const Layout = struct {
+const ModelView = struct {
     embed: []f32, // [vocab, hidden]（与 lm_head 共享）
     layers: []LayerViews,
     norm: []f32, // [hidden]
 
-    fn empty() Layout {
+    fn empty() ModelView {
         return .{ .embed = &.{}, .layers = &.{}, .norm = &.{} };
     }
 
@@ -1498,8 +1522,8 @@ const Layout = struct {
         return cfg.vocab * cfg.hidden + cfg.layers * (attn_norm + mlp) + cfg.hidden;
     }
 
-    fn build(alloc: Allocator, buf: []f32, cfg: Config) !Layout {
-        std.debug.assert(buf.len == Layout.paramCount(cfg));
+    fn build(alloc: Allocator, buf: []f32, cfg: Config) !ModelView {
+        std.debug.assert(buf.len == ModelView.paramCount(cfg));
         var off: usize = 0;
         const embed_len = cfg.vocab * cfg.hidden;
         const embed = buf[off .. off + embed_len];
@@ -1566,7 +1590,7 @@ const Layout = struct {
 
 const LoraKind = enum(u2) { q = 0, k = 1, v = 2, o = 3 };
 
-const LoraTarget = struct {
+const LoraView = struct {
     layer: usize,
     kind: LoraKind,
     in_dim: usize,
@@ -1582,24 +1606,24 @@ const LoraTarget = struct {
     vb: []f32,
 };
 
-const LoraState = struct {
+const Lora = struct {
     rank: usize,
     scale: f32,
     params: []f32,
     grads: []f32,
     m: []f32,
     v: []f32,
-    targets: []LoraTarget,
+    targets: []LoraView,
     target_map: []i32, // layers * 4，没有目标时为 -1
     step: u64 = 0,
 
-    fn get(self: *LoraState, layer: usize, kind: LoraKind) ?*LoraTarget {
+    fn get(self: *Lora, layer: usize, kind: LoraKind) ?*LoraView {
         const idx = self.target_map[layer * 4 + @backingInt(kind)];
         if (idx < 0) return null;
         return &self.targets[@intCast(idx)];
     }
 
-    fn init(alloc: Allocator, cfg: Config, rank: usize, scale: f32, seed: u64) !LoraState {
+    fn init(alloc: Allocator, cfg: Config, rank: usize, scale: f32, seed: u64) !Lora {
         const kv_square = cfg.kv_dim == cfg.hidden;
         const per_layer: usize = 2 + @as(usize, if (kv_square) 2 else 0);
         const n_targets = cfg.layers * per_layer;
@@ -1611,7 +1635,7 @@ const LoraState = struct {
         @memset(grads, 0);
         @memset(m, 0);
         @memset(v, 0);
-        const targets = try alloc.alloc(LoraTarget, n_targets);
+        const targets = try alloc.alloc(LoraView, n_targets);
         const target_map = try alloc.alloc(i32, cfg.layers * 4);
         @memset(target_map, -1);
         var rng = std.Random.DefaultPrng.init(seed);
@@ -1629,7 +1653,7 @@ const LoraState = struct {
                 if (kd.in != kd.out) continue;
                 const alen = rank * kd.in;
                 const blen = kd.out * rank;
-                const t = LoraTarget{
+                const t = LoraView{
                     .layer = li,
                     .kind = kd.ck,
                     .in_dim = kd.in,
@@ -1670,36 +1694,40 @@ const Model = struct {
     cfg: Config,
     params: []f32,
     grads: []f32,
-    p: Layout,
-    g: Layout,
-    cos: []f32, // [max_seq, head_dim/2]
+    param_view: ModelView, // params 的分区视图
+    grad_view: ModelView, // grads 的分区视图
+    cos: []f32,           // [max_seq, head_dim/2]
     sin: []f32,
     adam_m: []f32,
     adam_v: []f32,
     adam_step: u64 = 0,
     optimizer_step_count: u64 = 0,
     train_base: bool = true,
-    lora: ?*LoraState = null,
+    lora: ?*Lora = null,
 
-    fn init(alloc: Allocator, cfg: Config, seed: u64) !Model {
-        const total = Layout.paramCount(cfg);
+    /// 需要全量训练时分配 grads / Adam 状态；LoRA 模式传 false，
+    /// 只保留基座 params 和 param_view，不分配无用的基座梯度与动量。
+    fn initWithState(alloc: Allocator, cfg: Config, seed: u64, with_state: bool) !Model {
+        const total = ModelView.paramCount(cfg);
         const params = try alloc.alloc(f32, total);
-        const grads = try alloc.alloc(f32, total);
-        const adam_m = try alloc.alloc(f32, total);
-        const adam_v = try alloc.alloc(f32, total);
-        @memset(grads, 0);
-        @memset(adam_m, 0);
-        @memset(adam_v, 0);
+        const grads: []f32 = if (with_state) try alloc.alloc(f32, total) else &.{};
+        const adam_m: []f32 = if (with_state) try alloc.alloc(f32, total) else &.{};
+        const adam_v: []f32 = if (with_state) try alloc.alloc(f32, total) else &.{};
+        if (with_state) {
+            @memset(grads, 0);
+            @memset(adam_m, 0);
+            @memset(adam_v, 0);
+        }
 
         var prng = std.Random.DefaultPrng.init(seed);
         const rnd = prng.random();
         for (params) |*w| w.* = rnd.floatNorm(f32) * 0.02;
 
-        const p = try Layout.build(alloc, params, cfg);
-        const g = try Layout.build(alloc, grads, cfg);
+        const view = try ModelView.build(alloc, params, cfg);
+        const grad_view = if (with_state) try ModelView.build(alloc, grads, cfg) else ModelView.empty();
 
-        @memset(p.norm, 1.0);
-        for (p.layers) |lv| {
+        @memset(view.norm, 1.0);
+        for (view.layers) |lv| {
             @memset(lv.q_norm, 1.0);
             @memset(lv.k_norm, 1.0);
             @memset(lv.in_ln, 1.0);
@@ -1719,76 +1747,43 @@ const Model = struct {
                 sin[t * half + i] = @floatCast(@sin(angle));
             }
         }
-
         return .{
             .alloc = alloc,
             .cfg = cfg,
             .params = params,
             .grads = grads,
-            .p = p,
-            .g = g,
+            .param_view = view,
+            .grad_view = grad_view,
             .cos = cos,
             .sin = sin,
             .adam_m = adam_m,
             .adam_v = adam_v,
+            .train_base = with_state,
         };
     }
 
+    fn init(alloc: Allocator, cfg: Config, seed: u64) !Model {
+        return initWithState(alloc, cfg, seed, true);
+    }
+
+    fn initParamsOnly(alloc: Allocator, cfg: Config, seed: u64) !Model {
+        return initWithState(alloc, cfg, seed, false);
+    }
+
     fn initInference(alloc: Allocator, cfg: Config, seed: u64) !Model {
-        const total = Layout.paramCount(cfg);
-        const params = try alloc.alloc(f32, total);
-        var prng = std.Random.DefaultPrng.init(seed);
-        const rnd = prng.random();
-        for (params) |*w| w.* = rnd.floatNorm(f32) * 0.02;
-
-        const p = try Layout.build(alloc, params, cfg);
-        @memset(p.norm, 1.0);
-        for (p.layers) |lv| {
-            @memset(lv.q_norm, 1.0);
-            @memset(lv.k_norm, 1.0);
-            @memset(lv.in_ln, 1.0);
-            @memset(lv.post_ln, 1.0);
-        }
-
-        const half = cfg.head_dim / 2;
-        const cos = try alloc.alloc(f32, cfg.max_seq * half);
-        const sin = try alloc.alloc(f32, cfg.max_seq * half);
-        const theta_f: f64 = @floatCast(cfg.rope_theta);
-        for (0..cfg.max_seq) |t| {
-            for (0..half) |i| {
-                const exp_f = 2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(cfg.head_dim));
-                const inv_freq = 1.0 / std.math.pow(f64, theta_f, exp_f);
-                const angle = @as(f64, @floatFromInt(t)) * inv_freq;
-                cos[t * half + i] = @floatCast(@cos(angle));
-                sin[t * half + i] = @floatCast(@sin(angle));
-            }
-        }
-        return .{
-            .alloc = alloc,
-            .cfg = cfg,
-            .params = params,
-            .grads = &.{},
-            .p = p,
-            .g = Layout.empty(),
-            .cos = cos,
-            .sin = sin,
-            .adam_m = &.{},
-            .adam_v = &.{},
-            .train_base = false,
-            .lora = null,
-        };
+        return initWithState(alloc, cfg, seed, false);
     }
 
     fn cloneForRef(alloc: Allocator, src: *const Model) !Model {
         const params = try alloc.dupe(f32, src.params);
-        const p = try Layout.build(alloc, params, src.cfg);
+        const view = try ModelView.build(alloc, params, src.cfg);
         return .{
             .alloc = alloc,
             .cfg = src.cfg,
             .params = params,
             .grads = &.{},
-            .p = p,
-            .g = Layout.empty(),
+            .param_view = view,
+            .grad_view = ModelView.empty(),
             .cos = src.cos,
             .sin = src.sin,
             .adam_m = &.{},
@@ -1806,15 +1801,15 @@ const Model = struct {
         @memset(grads, 0);
         @memset(adam_m, 0);
         @memset(adam_v, 0);
-        const p = try Layout.build(alloc, params, src.cfg);
-        const g = try Layout.build(alloc, grads, src.cfg);
+        const view = try ModelView.build(alloc, params, src.cfg);
+        const grad_view = try ModelView.build(alloc, grads, src.cfg);
         return .{
             .alloc = alloc,
             .cfg = src.cfg,
             .params = params,
             .grads = grads,
-            .p = p,
-            .g = g,
+            .param_view = view,
+            .grad_view = grad_view,
             .cos = src.cos,
             .sin = src.sin,
             .adam_m = adam_m,
@@ -1825,84 +1820,103 @@ const Model = struct {
     }
 
     fn initLora(model: *Model, rank: usize, scale: f32, seed: u64) !void {
-        const ls = try model.alloc.create(LoraState);
-        ls.* = try LoraState.init(model.alloc, model.cfg, rank, scale, seed);
+        const ls = try model.alloc.create(Lora);
+        ls.* = try Lora.init(model.alloc, model.cfg, rank, scale, seed);
         model.lora = ls;
         model.train_base = false;
     }
 };
 
 const LayerCache = struct {
-    h_in: []f32, // [T, H]
-    ln1: []f32, // [T, H]
-    q_pre: []f32, // [T, H]，q_norm 之前
-    q_rope: []f32, // [T, H]，q_norm + RoPE 之后
-    k_pre: []f32, // [T, KV]，k_norm 之前
-    k_rope: []f32, // [T, KV]，k_norm + RoPE 之后
-    v: []f32, // [T, KV]
-    attn_p: []f32, // [T, n_heads, T]
-    attn_concat: []f32, // [T, H]
-    h_mid: []f32, // [T, H] = h_in + o_proj(attn)
-    ln2: []f32, // [T, H]
-    gate_pre: []f32, // dense MLP [T, I] 或 MoE 选中 expert [T, moe_inter]
-    up: []f32,
-    act: []f32,
-    // LoRA 缓存的中间量 h = x @ A^T，[T, rank]（关闭时为空）
-    lora_q_h: []f32,
-    lora_k_h: []f32,
-    lora_v_h: []f32,
-    lora_o_h: []f32,
-    // MoE 路由 / 选中 expert 的输出（dense 模式下为空）
-    moe_scores: []f32, // [T, E]
-    moe_idx: []u32, // [T]
-    moe_out: []f32, // [T, H]
+    // 每层前向激活：反向时需要，因此按层保存。
+    h_in: []f32,         // [T, H] 层输入（残差主干）
+    q_pre: []f32,        // [T, H] q_proj 输出（q_norm 之前）
+    k_pre: []f32,        // [T, KV] k_proj 输出（k_norm 之前）
+    v: []f32,            // [T, KV] v_proj 输出
+    attn_concat: []f32,  // [T, H] attention 输出（o_proj 之前）
+    h_mid: []f32,        // [T, H] h_in + o_proj(attn)
+    gate_pre: []f32,     // [T, act_dim] dense gate 输出 / MoE 选中 expert 的 gate
+    up: []f32,           // [T, act_dim] dense up 输出 / MoE 选中 expert 的 up
+    moe_scores: []f32,   // [T, E] MoE router 概率（仅 MoE）
+    moe_idx: []u32,      // [T] MoE 选中 expert 下标（仅 MoE）
+    moe_out: []f32,      // [T, H] MoE 选中 expert 输出（仅 MoE）
 };
 
+/// 激活缓存：同时保存前向激活（h）和前向临时缓冲，以及反向传播所需的
+/// 激活梯度（d*）。反向梯度是全局临时缓冲，逐层反向时复用，不按层保存。
 const Cache = struct {
     layers: []LayerCache,
-    h_a: []f32, // [T, H] 乒乓缓冲
-    h_b: []f32,
-    h_final: []f32, // 最终 norm 之前的层输出
-    normed: []f32, // 最终 norm 输出（lm_head / critic 输入）
-    normed2: []f32, // critic 第二次 norm 的输出
-    values: []f32, // critic 输出值 [T]
-    logits: []f32, // [T, V]
+    // 全局前向激活
+    h_final: []f32,      // [T, H] 最后一层输出，最终 norm 的输入
+    normed: []f32,       // [T, H] 最终 norm 输出，lm_head 的输入
+    logits: []f32,       // [T, V]，损失函数会原地改写成 dLogits
+
+    // 各层共享的前向临时缓冲（每层复用，不按层保存）
+    ln1: []f32,          // [T, H] RMSNorm(h_in) 的临时结果
+    ln2: []f32,          // [T, H] RMSNorm(h_mid) 的临时结果
+    q_rope: []f32,       // [T, H] 当前层 q 经过 q_norm + RoPE 的临时结果
+    k_rope: []f32,       // [T, KV] 当前层 k 经过 k_norm + RoPE 的临时结果
+    attn_p: []f32,       // [T, n_heads, T] 当前层注意力概率
+    act: []f32,          // [T, act_dim] SwiGLU 激活的临时结果
+
+    // 反向传播的激活梯度（全局复用，不按层保存）
+    dH: []f32,           // [T, H] 当前层输出梯度；反向结束时复写为输入梯度
+    dH_mid: []f32,       // [T, H] h_mid 的梯度
+    dNormed: []f32,      // [T, H] normed 的梯度
+    dLn2: []f32,         // [T, H] ln2 的梯度
+    dAct: []f32,         // [T, act_dim] MLP 激活的梯度
+    dGate: []f32,        // [T, act_dim] MLP gate 的梯度
+    dUp: []f32,          // [T, act_dim] MLP up 的梯度
+    dAttnConcat: []f32,  // [T, H] attention 输出梯度
+    dQ_rope: []f32,      // [T, H] attention 反向后 q 的梯度（原地做 RoPE 反向）
+    dK_rope: []f32,      // [T, KV] attention 反向后 k 的梯度（原地做 RoPE 反向）
+    dV: []f32,           // [T, KV] v 的梯度
+    dQ_pre: []f32,       // [T, H] q_norm 反向后的 q_proj 梯度
+    dK_pre: []f32,       // [T, KV] k_norm 反向后的 k_proj 梯度
+    dLn1: []f32,         // [T, H] q/k/v 投影反向后的 ln1 梯度
+    dp_buf: []f32,       // [T] attention softmax 反向的临时缓冲
+    lora_h: []f32,       // [T, rank] LoRA h = x @ A^T 临时缓冲
+    dLoraH: []f32,       // [T, rank] LoRA dh = dy @ B 临时缓冲
+
+    // MoE 专用临时缓冲（dense 模式下为空）
+    moe_tokens: []u32,       // [T] 当前 expert 处理的 token 下标
+    moe_x: []f32,            // [T, H] 选中 token 的输入
+    moe_tmp_h: []f32,        // [T, H] 前向 expert 输出 / 反向 dy 临时缓冲
+    moe_gate: []f32,         // [T, M] 前向 gate / 反向 dGate 临时缓冲
+    moe_up: []f32,           // [T, M] 前向 up / 反向 dUp 临时缓冲
+    moe_dact: []f32,         // [T, M] 选中 token 的 dAct
+    moe_dln2: []f32,         // [T, H] 选中 token 的 dLn2
+    moe_dlogits: []f32,      // [T, E] router logits 梯度（STE + aux）
+    moe_dlogits_aux: []f32,  // [T, E] router logits 的 aux 梯度
+    moe_loads: []f32,        // [E] 每个 expert 的 token 负载比例
     aux_loss: f64 = 0,
-    // MoE 前向临时缓冲
-    moe_tokens: []u32,
-    moe_x: []f32,
-    moe_gate_tmp: []f32,
-    moe_up_tmp: []f32,
-    moe_act_tmp: []f32,
-    moe_out_tmp: []f32,
 
     fn init(alloc: Allocator, cfg: Config) !Cache {
+        return initWithMode(alloc, cfg, true);
+    }
+
+    /// 只做前向（例如蒸馏教师模型）：不分配任何反向梯度缓冲。
+    fn initForwardOnly(alloc: Allocator, cfg: Config) !Cache {
+        return initWithMode(alloc, cfg, false);
+    }
+
+    fn initWithMode(alloc: Allocator, cfg: Config, need_backward: bool) !Cache {
         const T = cfg.max_seq;
         const H = cfg.hidden;
         const act_dim = cfg.actDim();
         const KV = cfg.kv_dim;
+        const lora_len = T * cfg.lora_rank;
         const layers = try alloc.alloc(LayerCache, cfg.layers);
-        const lora_len = cfg.max_seq * cfg.lora_rank;
         for (layers) |*lc| {
             lc.* = .{
                 .h_in = try alloc.alloc(f32, T * H),
-                .ln1 = try alloc.alloc(f32, T * H),
                 .q_pre = try alloc.alloc(f32, T * H),
-                .q_rope = try alloc.alloc(f32, T * H),
                 .k_pre = try alloc.alloc(f32, T * KV),
-                .k_rope = try alloc.alloc(f32, T * KV),
                 .v = try alloc.alloc(f32, T * KV),
-                .attn_p = try alloc.alloc(f32, T * cfg.n_heads * T),
                 .attn_concat = try alloc.alloc(f32, T * H),
                 .h_mid = try alloc.alloc(f32, T * H),
-                .ln2 = try alloc.alloc(f32, T * H),
                 .gate_pre = try alloc.alloc(f32, T * act_dim),
                 .up = try alloc.alloc(f32, T * act_dim),
-                .act = try alloc.alloc(f32, T * act_dim),
-                .lora_q_h = if (cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
-                .lora_k_h = if (cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
-                .lora_v_h = if (cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
-                .lora_o_h = if (cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
                 .moe_scores = if (cfg.use_moe) try alloc.alloc(f32, T * cfg.num_experts) else &.{},
                 .moe_idx = if (cfg.use_moe) try alloc.alloc(u32, T) else &.{},
                 .moe_out = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
@@ -1910,102 +1924,42 @@ const Cache = struct {
         }
         return .{
             .layers = layers,
-            .h_a = try alloc.alloc(f32, T * H),
-            .h_b = try alloc.alloc(f32, T * H),
             .h_final = try alloc.alloc(f32, T * H),
             .normed = try alloc.alloc(f32, T * H),
-            .normed2 = try alloc.alloc(f32, T * H),
-            .values = try alloc.alloc(f32, T),
             .logits = try alloc.alloc(f32, T * cfg.vocab),
+            .ln1 = try alloc.alloc(f32, T * H),
+            .ln2 = try alloc.alloc(f32, T * H),
+            .q_rope = try alloc.alloc(f32, T * H),
+            .k_rope = try alloc.alloc(f32, T * KV),
+            .attn_p = try alloc.alloc(f32, T * cfg.n_heads * T),
+            .act = try alloc.alloc(f32, T * act_dim),
+            .dH = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dH_mid = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dNormed = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dLn2 = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dAct = if (need_backward) try alloc.alloc(f32, T * act_dim) else &.{},
+            .dGate = if (need_backward) try alloc.alloc(f32, T * act_dim) else &.{},
+            .dUp = if (need_backward) try alloc.alloc(f32, T * act_dim) else &.{},
+            .dAttnConcat = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dQ_rope = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dK_rope = if (need_backward) try alloc.alloc(f32, T * KV) else &.{},
+            .dV = if (need_backward) try alloc.alloc(f32, T * KV) else &.{},
+            .dQ_pre = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dK_pre = if (need_backward) try alloc.alloc(f32, T * KV) else &.{},
+            .dLn1 = if (need_backward) try alloc.alloc(f32, T * H) else &.{},
+            .dp_buf = if (need_backward) try alloc.alloc(f32, T) else &.{},
+            .lora_h = if (cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
+            .dLoraH = if (need_backward and cfg.lora_rank > 0) try alloc.alloc(f32, lora_len) else &.{},
             .moe_tokens = if (cfg.use_moe) try alloc.alloc(u32, T) else &.{},
             .moe_x = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
-            .moe_gate_tmp = if (cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
-            .moe_up_tmp = if (cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
-            .moe_act_tmp = if (cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
-            .moe_out_tmp = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
-        };
-    }
-};
-
-const GradWork = struct {
-    dH_cur: []f32, // [T, H]
-    dH_tmp: []f32, // [T, H]
-    dH_mid: []f32, // [T, H]
-    dH_in: []f32, // [T, H]
-    dNormed: []f32, // [T, H]
-    dLn2: []f32, // [T, H]
-    dAct: []f32, // [T, act_dim]
-    dGate: []f32, // [T, act_dim]
-    dUp: []f32, // [T, act_dim]
-    dAttnConcat: []f32, // [T, H]
-    dQ_rope: []f32, // [T, H]
-    dQ_norm: []f32, // [T, H]
-    dQ_pre: []f32, // [T, H]
-    dK_rope: []f32, // [T, KV]
-    dK_norm: []f32, // [T, KV]
-    dK_pre: []f32, // [T, KV]
-    dV_pre: []f32, // [T, KV]
-    dLn1: []f32, // [T, H]
-    dp_buf: []f32, // [T]
-    lora_dh: []f32, // [T, rank]
-    // MoE 反向临时缓冲
-    moe_idx_buf: []u32,
-    moe_x: []f32,
-    moe_dy: []f32,
-    moe_act: []f32,
-    moe_gate: []f32,
-    moe_up: []f32,
-    moe_dact: []f32,
-    moe_dgate: []f32,
-    moe_dup: []f32,
-    moe_dln2: []f32,
-    moe_dlogits: []f32,
-    moe_dlogits_aux: []f32,
-    moe_loads: []f32,
-    // 供 reward/RL/DPO 使用的额外辅助缓冲
-    scratch_h: []f32,
-
-    fn init(alloc: Allocator, cfg: Config) !GradWork {
-        const T = cfg.max_seq;
-        const H = cfg.hidden;
-        const I = cfg.actDim();
-        const KV = cfg.kv_dim;
-        const E = cfg.num_experts;
-        return .{
-            .dH_cur = try alloc.alloc(f32, T * H),
-            .dH_tmp = try alloc.alloc(f32, T * H),
-            .dH_mid = try alloc.alloc(f32, T * H),
-            .dH_in = try alloc.alloc(f32, T * H),
-            .dNormed = try alloc.alloc(f32, T * H),
-            .dLn2 = try alloc.alloc(f32, T * H),
-            .dAct = try alloc.alloc(f32, T * I),
-            .dGate = try alloc.alloc(f32, T * I),
-            .dUp = try alloc.alloc(f32, T * I),
-            .dAttnConcat = try alloc.alloc(f32, T * H),
-            .dQ_rope = try alloc.alloc(f32, T * H),
-            .dQ_norm = try alloc.alloc(f32, T * H),
-            .dQ_pre = try alloc.alloc(f32, T * H),
-            .dK_rope = try alloc.alloc(f32, T * KV),
-            .dK_norm = try alloc.alloc(f32, T * KV),
-            .dK_pre = try alloc.alloc(f32, T * KV),
-            .dV_pre = try alloc.alloc(f32, T * KV),
-            .dLn1 = try alloc.alloc(f32, T * H),
-            .dp_buf = try alloc.alloc(f32, T),
-            .lora_dh = if (cfg.lora_rank > 0) try alloc.alloc(f32, T * cfg.lora_rank) else &.{},
-            .moe_idx_buf = if (cfg.use_moe) try alloc.alloc(u32, T) else &.{},
-            .moe_x = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
-            .moe_dy = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
-            .moe_act = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_gate = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_up = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_dact = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_dgate = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_dup = if (cfg.use_moe) try alloc.alloc(f32, T * I) else &.{},
-            .moe_dln2 = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
-            .moe_dlogits = if (cfg.use_moe) try alloc.alloc(f32, T * E) else &.{},
-            .moe_dlogits_aux = if (cfg.use_moe) try alloc.alloc(f32, T * E) else &.{},
-            .moe_loads = if (cfg.use_moe) try alloc.alloc(f32, E) else &.{},
-            .scratch_h = try alloc.alloc(f32, T * H),
+            .moe_tmp_h = if (cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
+            .moe_gate = if (cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
+            .moe_up = if (cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
+            .moe_dact = if (need_backward and cfg.use_moe) try alloc.alloc(f32, T * act_dim) else &.{},
+            .moe_dln2 = if (need_backward and cfg.use_moe) try alloc.alloc(f32, T * H) else &.{},
+            .moe_dlogits = if (need_backward and cfg.use_moe) try alloc.alloc(f32, T * cfg.num_experts) else &.{},
+            .moe_dlogits_aux = if (need_backward and cfg.use_moe) try alloc.alloc(f32, T * cfg.num_experts) else &.{},
+            .moe_loads = if (need_backward and cfg.use_moe) try alloc.alloc(f32, cfg.num_experts) else &.{},
         };
     }
 };
@@ -2028,16 +1982,19 @@ inline fn linearBwdWeight(pool: *Pool, dy: []const f32, x: []const f32, dw: []f3
     gemmTN(pool, dw, dy, x, out_dim, in_dim, rows, 1.0);
 }
 
-fn linearFwdLora(pool: *Pool, lora: ?*LoraState, layer: usize, kind: LoraKind, x: []const f32, w: []const f32, y: []f32, rows: usize, in_dim: usize, out_dim: usize, accumulate: bool, h_cache: []f32) void {
+fn linearFwdLora(pool: *Pool, lora: ?*Lora, layer: usize, kind: LoraKind, x: []const f32, w: []const f32, y: []f32, rows: usize, in_dim: usize, out_dim: usize, accumulate: bool, h_buf: []f32) void {
     linearFwd(pool, x, w, y, rows, in_dim, out_dim, accumulate);
     if (lora) |ls| {
         if (ls.get(layer, kind)) |t| {
-            gemmNT(pool, h_cache, x, t.a, rows, t.rank, in_dim, false, 1.0);
-            gemmNT(pool, y, h_cache, t.b, rows, out_dim, t.rank, true, ls.scale);
+            gemmNT(pool, h_buf, x, t.a, rows, t.rank, in_dim, false, 1.0);
+            gemmNT(pool, y, h_buf, t.b, rows, out_dim, t.rank, true, ls.scale);
         }
     }
 }
 
+/// 线性层反向（可选 LoRA 分支）。基座输入梯度始终计算（需要往前传），
+/// 但基座权重梯度只在调用方 train_base=true 时写入；LoRA 的 h 和 dh
+/// 使用 Cache 中共享的临时缓冲，不再为每层单独保存。
 fn linearBwdInputLora(
     model: *Model,
     pool: *Pool,
@@ -2051,16 +2008,17 @@ fn linearBwdInputLora(
     out_dim: usize,
     accumulate_dx: bool,
     x_lora: []const f32,
-    h_cache: []f32,
-    dh_buf: []f32,
+    lora_h_buf: []f32,
+    lora_dh_buf: []f32,
 ) void {
     linearBwdInput(pool, dy, w, dx, rows, in_dim, out_dim, accumulate_dx);
     if (model.lora) |ls| {
         if (ls.get(layer, kind)) |t| {
-            gemmNN(pool, dh_buf, dy, t.b, rows, t.rank, out_dim, false, 1.0);
-            gemmNN(pool, dx, dh_buf, t.a, rows, in_dim, t.rank, true, ls.scale);
-            gemmTN(pool, t.gb, dy, h_cache, out_dim, t.rank, rows, ls.scale);
-            gemmTN(pool, t.ga, dh_buf, x_lora, t.rank, in_dim, rows, ls.scale);
+            gemmNT(pool, lora_h_buf, x_lora, t.a, rows, t.rank, in_dim, false, 1.0);
+            gemmNN(pool, lora_dh_buf, dy, t.b, rows, t.rank, out_dim, false, 1.0);
+            gemmNN(pool, dx, lora_dh_buf, t.a, rows, in_dim, t.rank, true, ls.scale);
+            gemmTN(pool, t.gb, dy, lora_h_buf, out_dim, t.rank, rows, ls.scale);
+            gemmTN(pool, t.ga, lora_dh_buf, x_lora, t.rank, in_dim, rows, ls.scale);
         }
     }
 }
@@ -2140,7 +2098,9 @@ fn silu(x: f32) f32 {
     return x / (1.0 + @exp(-x));
 }
 
-fn attentionForward(cfg: Config, lc: *LayerCache, T: usize) void {
+/// 计算当前层的因果注意力概率 P[t, h, j] = softmax(q_t·k_j / sqrt(D))。
+/// 前向用它得到 attention 输出；反向中会按需重新计算，不按层保存 attn_p。
+fn fillAttentionProb(cfg: Config, q_rope: []const f32, k_rope: []const f32, attn_p: []f32, T: usize) void {
     const H = cfg.hidden;
     const KV = cfg.kv_dim;
     const D = cfg.head_dim;
@@ -2148,12 +2108,12 @@ fn attentionForward(cfg: Config, lc: *LayerCache, T: usize) void {
     for (0..T) |t| {
         for (0..cfg.n_heads) |h| {
             const hkv = h / cfg.n_rep;
-            const q = lc.q_rope[t * H + h * D ..][0..D];
+            const q = q_rope[t * H + h * D ..][0..D];
             const pbase = (t * cfg.n_heads + h) * T;
-            const p = lc.attn_p[pbase .. pbase + T];
+            const p = attn_p[pbase .. pbase + T];
             var max_score: f32 = -std.math.inf(f32);
             for (0..t + 1) |j| {
-                const kptr = lc.k_rope[j * KV + hkv * D ..][0..D];
+                const kptr = k_rope[j * KV + hkv * D ..][0..D];
                 const sc = dotSlice(q, kptr, D) * inv_sqrt_d;
                 p[j] = sc;
                 if (sc > max_score) max_score = sc;
@@ -2166,7 +2126,20 @@ fn attentionForward(cfg: Config, lc: *LayerCache, T: usize) void {
             }
             const inv_sum = 1.0 / sum_exp;
             for (0..t + 1) |j| p[j] *= inv_sum;
+        }
+    }
+}
 
+fn attentionForward(cfg: Config, q_rope: []const f32, k_rope: []const f32, lc: *LayerCache, attn_p: []f32, T: usize) void {
+    fillAttentionProb(cfg, q_rope, k_rope, attn_p, T);
+    const H = cfg.hidden;
+    const KV = cfg.kv_dim;
+    const D = cfg.head_dim;
+    for (0..T) |t| {
+        for (0..cfg.n_heads) |h| {
+            const hkv = h / cfg.n_rep;
+            const pbase = (t * cfg.n_heads + h) * T;
+            const p = attn_p[pbase .. pbase + T];
             const out = lc.attn_concat[t * H + h * D ..][0..D];
             @memset(out, 0);
             for (0..t + 1) |j| {
@@ -2177,34 +2150,34 @@ fn attentionForward(cfg: Config, lc: *LayerCache, T: usize) void {
     }
 }
 
-fn attentionBackward(cfg: Config, lc: *LayerCache, work: *GradWork, T: usize) void {
+fn attentionBackward(cfg: Config, lc: *LayerCache, cache: *Cache, T: usize) void {
     const H = cfg.hidden;
-    const KV = cfg.kv_dim;
     const D = cfg.head_dim;
     const inv_sqrt_d: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-    @memset(work.dQ_rope[0 .. T * H], 0);
-    @memset(work.dK_rope[0 .. T * KV], 0);
-    @memset(work.dV_pre[0 .. T * KV], 0);
+    @memset(cache.dQ_rope[0 .. T * H], 0);
+    @memset(cache.dK_rope[0 .. T * cfg.kv_dim], 0);
+    @memset(cache.dV[0 .. T * cfg.kv_dim], 0);
+
     for (0..T) |t| {
         for (0..cfg.n_heads) |h| {
             const hkv = h / cfg.n_rep;
-            const q = lc.q_rope[t * H + h * D ..][0..D];
-            const dout = work.dAttnConcat[t * H + h * D ..][0..D];
+            const q = cache.q_rope[t * H + h * D ..][0..D];
             const pbase = (t * cfg.n_heads + h) * T;
-            const p = lc.attn_p[pbase .. pbase + T];
+            const p = cache.attn_p[pbase .. pbase + T];
+            const dout = cache.dAttnConcat[t * H + h * D ..][0..D];
             var sum_pdp: f32 = 0;
             for (0..t + 1) |j| {
-                const vptr = lc.v[j * KV + hkv * D ..][0..D];
+                const vptr = lc.v[j * cfg.kv_dim + hkv * D ..][0..D];
                 const dp = dotSlice(dout, vptr, D);
-                work.dp_buf[j] = dp;
+                cache.dp_buf[j] = dp;
                 sum_pdp += p[j] * dp;
             }
-            const dq = work.dQ_rope[t * H + h * D ..][0..D];
+            const dq = cache.dQ_rope[t * H + h * D ..][0..D];
             for (0..t + 1) |j| {
-                const ds = p[j] * (work.dp_buf[j] - sum_pdp) * inv_sqrt_d;
-                const kptr = lc.k_rope[j * KV + hkv * D ..][0..D];
-                const dkptr = work.dK_rope[j * KV + hkv * D ..][0..D];
-                const vgrad = work.dV_pre[j * KV + hkv * D ..][0..D];
+                const ds = p[j] * (cache.dp_buf[j] - sum_pdp) * inv_sqrt_d;
+                const kptr = cache.k_rope[j * cfg.kv_dim + hkv * D ..][0..D];
+                const dkptr = cache.dK_rope[j * cfg.kv_dim + hkv * D ..][0..D];
+                const vgrad = cache.dV[j * cfg.kv_dim + hkv * D ..][0..D];
                 axpySlice(dq, kptr, ds, D);
                 axpySlice(dkptr, q, ds, D);
                 axpySlice(vgrad, dout, p[j], D);
@@ -2220,7 +2193,8 @@ fn moeForward(model: *Model, cache: *Cache, pool: *Pool, lc: *LayerCache, lv: La
     const H = cfg.hidden;
     const M = cfg.moe_inter;
     const E = cfg.num_experts;
-    gemmNT(pool, lc.moe_scores, lc.ln2, lv.router, T, E, H, false, 1.0);
+    const ln2 = cache.ln2;
+    gemmNT(pool, lc.moe_scores, ln2, lv.router, T, E, H, false, 1.0);
     for (0..T) |t| {
         const row = lc.moe_scores[t * E ..][0..E];
         var maxv: f32 = -std.math.inf(f32);
@@ -2254,19 +2228,18 @@ fn moeForward(model: *Model, cache: *Cache, pool: *Pool, lc: *LayerCache, lv: La
         const ex = lv.experts[e];
         for (0..n) |k| {
             const t = cache.moe_tokens[k];
-            @memcpy(cache.moe_x[k * H ..][0..H], lc.ln2[t * H ..][0..H]);
+            @memcpy(cache.moe_x[k * H ..][0..H], ln2[t * H ..][0..H]);
         }
-        linearFwd(pool, cache.moe_x[0 .. n * H], ex.gate, cache.moe_gate_tmp[0 .. n * M], n, H, M, false);
-        linearFwd(pool, cache.moe_x[0 .. n * H], ex.up, cache.moe_up_tmp[0 .. n * M], n, H, M, false);
-        for (0..n * M) |i| cache.moe_act_tmp[i] = silu(cache.moe_gate_tmp[i]) * cache.moe_up_tmp[i];
-        linearFwd(pool, cache.moe_act_tmp[0 .. n * M], ex.down, cache.moe_out_tmp[0 .. n * H], n, M, H, false);
+        linearFwd(pool, cache.moe_x[0 .. n * H], ex.gate, cache.moe_gate[0 .. n * M], n, H, M, false);
+        linearFwd(pool, cache.moe_x[0 .. n * H], ex.up, cache.moe_up[0 .. n * M], n, H, M, false);
+        for (0..n * M) |i| cache.act[i] = silu(cache.moe_gate[i]) * cache.moe_up[i];
+        linearFwd(pool, cache.act[0 .. n * M], ex.down, cache.moe_tmp_h[0 .. n * H], n, M, H, false);
         for (0..n) |k| {
             const t = cache.moe_tokens[k];
-            @memcpy(lc.moe_out[t * H ..][0..H], cache.moe_out_tmp[k * H ..][0..H]);
-            for (0..H) |i| h_out[t * H + i] += cache.moe_out_tmp[k * H + i];
-            @memcpy(lc.gate_pre[t * M ..][0..M], cache.moe_gate_tmp[k * M ..][0..M]);
-            @memcpy(lc.up[t * M ..][0..M], cache.moe_up_tmp[k * M ..][0..M]);
-            @memcpy(lc.act[t * M ..][0..M], cache.moe_act_tmp[k * M ..][0..M]);
+            @memcpy(lc.moe_out[t * H ..][0..H], cache.moe_tmp_h[k * H ..][0..H]);
+            for (0..H) |i| h_out[t * H + i] += cache.moe_tmp_h[k * H + i];
+            @memcpy(lc.gate_pre[t * M ..][0..M], cache.moe_gate[k * M ..][0..M]);
+            @memcpy(lc.up[t * M ..][0..M], cache.moe_up[k * M ..][0..M]);
         }
     }
     // Router 辅助损失（与 MOEFeedForward 公式相同：load * mean_score * E * coef）。
@@ -2285,54 +2258,57 @@ fn moeForward(model: *Model, cache: *Cache, pool: *Pool, lc: *LayerCache, lv: La
     cache.aux_loss += aux;
 }
 
-fn moeBackward(model: *Model, lc: *LayerCache, work: *GradWork, pool: *Pool, lv: LayerViews, gl: LayerViews, T: usize, aux_grad_scale: f32) void {
+fn moeBackward(model: *Model, lc: *LayerCache, cache: *Cache, pool: *Pool, lv: LayerViews, gl: LayerViews, T: usize, aux_grad_scale: f32) void {
     const cfg = model.cfg;
     const H = cfg.hidden;
     const M = cfg.moe_inter;
     const E = cfg.num_experts;
-    @memset(work.dLn2[0 .. T * H], 0);
+    const ln2 = cache.ln2;
     const train_base = model.train_base;
+    @memset(cache.dLn2[0 .. T * H], 0);
 
     // Experts（专家）。
     for (0..E) |e| {
         var n: usize = 0;
         for (0..T) |t| {
             if (lc.moe_idx[t] == e) {
-                work.moe_idx_buf[n] = @intCast(t);
+                cache.moe_tokens[n] = @intCast(t);
                 n += 1;
             }
         }
         if (n == 0) continue;
         const ex_p = lv.experts[e];
-        const ex_g = gl.experts[e];
+        const ex_g = if (train_base) gl.experts[e] else MlpViews.empty();
         for (0..n) |k| {
-            const t = work.moe_idx_buf[k];
-            @memcpy(work.moe_x[k * H ..][0..H], lc.ln2[t * H ..][0..H]);
-            @memcpy(work.moe_dy[k * H ..][0..H], work.dH_cur[t * H ..][0..H]);
-            @memcpy(work.moe_gate[k * M ..][0..M], lc.gate_pre[t * M ..][0..M]);
-            @memcpy(work.moe_up[k * M ..][0..M], lc.up[t * M ..][0..M]);
-            @memcpy(work.moe_act[k * M ..][0..M], lc.act[t * M ..][0..M]);
+            const t = cache.moe_tokens[k];
+            @memcpy(cache.moe_x[k * H ..][0..H], ln2[t * H ..][0..H]);
+            @memcpy(cache.moe_tmp_h[k * H ..][0..H], cache.dH[t * H ..][0..H]);
+            @memcpy(cache.moe_gate[k * M ..][0..M], lc.gate_pre[t * M ..][0..M]);
+            @memcpy(cache.moe_up[k * M ..][0..M], lc.up[t * M ..][0..M]);
         }
-        linearBwdInput(pool, work.moe_dy[0 .. n * H], ex_p.down, work.moe_dact[0 .. n * M], n, M, H, false);
-        if (train_base) linearBwdWeight(pool, work.moe_dy[0 .. n * H], work.moe_act[0 .. n * M], ex_g.down, n, M, H);
+        linearBwdInput(pool, cache.moe_tmp_h[0 .. n * H], ex_p.down, cache.moe_dact[0 .. n * M], n, M, H, false);
+        // 重算 SwiGLU 激活，用于 down 权重梯度。
+        for (0..n * M) |i| cache.act[i] = silu(cache.moe_gate[i]) * cache.moe_up[i];
+        if (train_base) linearBwdWeight(pool, cache.moe_tmp_h[0 .. n * H], cache.act[0 .. n * M], ex_g.down, n, M, H);
+        // SwiGLU 反向，直接复写 moe_gate/moe_up 为 dGate/dUp。
         for (0..n * M) |i| {
-            const g = work.moe_gate[i];
-            const u = work.moe_up[i];
+            const g = cache.moe_gate[i];
+            const u = cache.moe_up[i];
             const sig = 1.0 / (1.0 + @exp(-g));
             const dsilu = sig * (1.0 + g * (1.0 - sig));
-            const da = work.moe_dact[i];
-            work.moe_dgate[i] = da * u * dsilu;
-            work.moe_dup[i] = da * g * sig;
+            const da = cache.moe_dact[i];
+            cache.moe_gate[i] = da * u * dsilu;
+            cache.moe_up[i] = da * g * sig;
         }
-        linearBwdInput(pool, work.moe_dgate[0 .. n * M], ex_p.gate, work.moe_dln2[0 .. n * H], n, H, M, false);
-        linearBwdInput(pool, work.moe_dup[0 .. n * M], ex_p.up, work.moe_dln2[0 .. n * H], n, H, M, true);
+        linearBwdInput(pool, cache.moe_gate[0 .. n * M], ex_p.gate, cache.moe_dln2[0 .. n * H], n, H, M, false);
+        linearBwdInput(pool, cache.moe_up[0 .. n * M], ex_p.up, cache.moe_dln2[0 .. n * H], n, H, M, true);
         if (train_base) {
-            linearBwdWeight(pool, work.moe_dgate[0 .. n * M], work.moe_x[0 .. n * H], ex_g.gate, n, H, M);
-            linearBwdWeight(pool, work.moe_dup[0 .. n * M], work.moe_x[0 .. n * H], ex_g.up, n, H, M);
+            linearBwdWeight(pool, cache.moe_gate[0 .. n * M], cache.moe_x[0 .. n * H], ex_g.gate, n, H, M);
+            linearBwdWeight(pool, cache.moe_up[0 .. n * M], cache.moe_x[0 .. n * H], ex_g.up, n, H, M);
         }
         for (0..n) |k| {
-            const t = work.moe_idx_buf[k];
-            for (0..H) |i| work.dLn2[t * H + i] += work.moe_dln2[k * H + i];
+            const t = cache.moe_tokens[k];
+            for (0..H) |i| cache.dLn2[t * H + i] += cache.moe_dln2[k * H + i];
         }
     }
 
@@ -2342,38 +2318,34 @@ fn moeBackward(model: *Model, lc: *LayerCache, work: *GradWork, pool: *Pool, lv:
         for (0..T) |t| {
             if (lc.moe_idx[t] == e) count += 1;
         }
-        work.moe_loads[e] = @as(f32, @floatFromInt(count)) / @as(f32, @floatFromInt(T));
+        cache.moe_loads[e] = @as(f32, @floatFromInt(count)) / @as(f32, @floatFromInt(T));
     }
     const daux_const = aux_grad_scale * cfg.router_aux_coef * @as(f32, @floatFromInt(E)) / @as(f32, @floatFromInt(T));
     for (0..T) |t| {
         const scores = lc.moe_scores[t * E ..][0..E];
-        const dout = work.dH_cur[t * H ..][0..H];
+        const dout = cache.dH[t * H ..][0..H];
         const mout = lc.moe_out[t * H ..][0..H];
         const g_ste = dotSlice(mout, dout, H);
         const sel = lc.moe_idx[t];
         var sum_aux: f32 = 0;
-        for (0..E) |e| sum_aux += scores[e] * daux_const * work.moe_loads[e];
+        for (0..E) |e| sum_aux += scores[e] * daux_const * cache.moe_loads[e];
         for (0..E) |e| {
-            const daux_log = scores[e] * (daux_const * work.moe_loads[e] - sum_aux);
+            const daux_log = scores[e] * (daux_const * cache.moe_loads[e] - sum_aux);
             var dste_log: f32 = 0;
             if (e == sel) {
                 dste_log = scores[e] * (g_ste - scores[sel] * g_ste);
             } else {
                 dste_log = -scores[e] * scores[sel] * g_ste;
             }
-            work.moe_dlogits[t * E + e] = daux_log + dste_log;
-            work.moe_dlogits_aux[t * E + e] = daux_log;
+            cache.moe_dlogits[t * E + e] = daux_log + dste_log;
+            cache.moe_dlogits_aux[t * E + e] = daux_log;
         }
     }
     // straight-through top-1 使用 gate(x.detach())：梯度传到
     // router 权重，不传到 router 输入。只有 aux loss 的梯度流向 x。
-    linearBwdInput(pool, work.moe_dlogits_aux[0 .. T * E], lv.router, work.dLn2[0 .. T * H], T, H, E, true);
-    if (train_base) linearBwdWeight(pool, work.moe_dlogits[0 .. T * E], lc.ln2[0 .. T * H], gl.router, T, H, E);
+    linearBwdInput(pool, cache.moe_dlogits_aux[0 .. T * E], lv.router, cache.dLn2[0 .. T * H], T, H, E, true);
+    if (train_base) linearBwdWeight(pool, cache.moe_dlogits[0 .. T * E], ln2[0 .. T * H], gl.router, T, H, E);
 }
-
-// ============================================================================
-// 08. 模型前向、反向与 CE 损失
-// ============================================================================
 
 fn forwardBackbone(model: *Model, cache: *Cache, pool: *Pool, tokens: []const u32, T: usize) void {
     const cfg = model.cfg;
@@ -2382,52 +2354,49 @@ fn forwardBackbone(model: *Model, cache: *Cache, pool: *Pool, tokens: []const u3
     const D = cfg.head_dim;
     cache.aux_loss = 0;
 
-    var h_cur = cache.h_a;
-    var h_next = cache.h_b;
+    const first = &cache.layers[0];
     for (0..T) |t| {
         const tok_idx = tokens[t];
-        @memcpy(h_cur[t * H ..][0..H], model.p.embed[tok_idx * H ..][0..H]);
+        @memcpy(first.h_in[t * H ..][0..H], model.param_view.embed[tok_idx * H ..][0..H]);
     }
     for (0..cfg.layers) |li| {
-        const lv = model.p.layers[li];
+        const lv = model.param_view.layers[li];
         const lc = &cache.layers[li];
-        @memcpy(lc.h_in[0 .. T * H], h_cur[0 .. T * H]);
-        rmsnormForward(lc.h_in, lv.in_ln, lc.ln1, T, H, cfg.rms_eps);
-        linearFwdLora(pool, model.lora, li, .q, lc.ln1, lv.q, lc.q_pre, T, H, H, false, lc.lora_q_h);
-        linearFwdLora(pool, model.lora, li, .k, lc.ln1, lv.k, lc.k_pre, T, H, KV, false, lc.lora_k_h);
-        linearFwdLora(pool, model.lora, li, .v, lc.ln1, lv.v, lc.v, T, H, KV, false, lc.lora_v_h);
+        const out = if (li + 1 < cfg.layers) cache.layers[li + 1].h_in else cache.h_final;
 
-        rmsnormForward(lc.q_pre, lv.q_norm, lc.q_rope, T * cfg.n_heads, D, cfg.rms_eps);
-        rmsnormForward(lc.k_pre, lv.k_norm, lc.k_rope, T * cfg.n_kv_heads, D, cfg.rms_eps);
-        ropeForward(lc.q_rope, model.cos, model.sin, T, cfg.n_heads, D);
-        ropeForward(lc.k_rope, model.cos, model.sin, T, cfg.n_kv_heads, D);
-        attentionForward(cfg, lc, T);
+        // 前向临时缓冲 ln1/ln2/q_rope/k_rope/attn_p/act 在各层复用。
+        rmsnormForward(lc.h_in, lv.in_ln, cache.ln1, T, H, cfg.rms_eps);
+        linearFwdLora(pool, model.lora, li, .q, cache.ln1, lv.q, lc.q_pre, T, H, H, false, cache.lora_h);
+        linearFwdLora(pool, model.lora, li, .k, cache.ln1, lv.k, lc.k_pre, T, H, KV, false, cache.lora_h);
+        linearFwdLora(pool, model.lora, li, .v, cache.ln1, lv.v, lc.v, T, H, KV, false, cache.lora_h);
+
+        rmsnormForward(lc.q_pre, lv.q_norm, cache.q_rope, T * cfg.n_heads, D, cfg.rms_eps);
+        rmsnormForward(lc.k_pre, lv.k_norm, cache.k_rope, T * cfg.n_kv_heads, D, cfg.rms_eps);
+        ropeForward(cache.q_rope, model.cos, model.sin, T, cfg.n_heads, D);
+        ropeForward(cache.k_rope, model.cos, model.sin, T, cfg.n_kv_heads, D);
+        attentionForward(cfg, cache.q_rope, cache.k_rope, lc, cache.attn_p, T);
 
         @memcpy(lc.h_mid[0 .. T * H], lc.h_in[0 .. T * H]);
-        linearFwdLora(pool, model.lora, li, .o, lc.attn_concat, lv.o, lc.h_mid, T, H, H, true, lc.lora_o_h);
+        linearFwdLora(pool, model.lora, li, .o, lc.attn_concat, lv.o, lc.h_mid, T, H, H, true, cache.lora_h);
 
-        rmsnormForward(lc.h_mid, lv.post_ln, lc.ln2, T, H, cfg.rms_eps);
+        rmsnormForward(lc.h_mid, lv.post_ln, cache.ln2, T, H, cfg.rms_eps);
         if (cfg.use_moe) {
-            moeForward(model, cache, pool, lc, lv, lc.h_mid, h_next, T);
+            moeForward(model, cache, pool, lc, lv, lc.h_mid, out, T);
         } else {
             const I = cfg.intermediate;
-            linearFwd(pool, lc.ln2, lv.gate, lc.gate_pre, T, H, I, false);
-            linearFwd(pool, lc.ln2, lv.up, lc.up, T, H, I, false);
-            for (0..T * I) |idx| lc.act[idx] = silu(lc.gate_pre[idx]) * lc.up[idx];
-            @memcpy(h_next[0 .. T * H], lc.h_mid[0 .. T * H]);
-            linearFwd(pool, lc.act, lv.down, h_next, T, I, H, true);
+            linearFwd(pool, cache.ln2, lv.gate, lc.gate_pre, T, H, I, false);
+            linearFwd(pool, cache.ln2, lv.up, lc.up, T, H, I, false);
+            for (0..T * I) |idx| cache.act[idx] = silu(lc.gate_pre[idx]) * lc.up[idx];
+            @memcpy(out[0 .. T * H], lc.h_mid[0 .. T * H]);
+            linearFwd(pool, cache.act, lv.down, out, T, I, H, true);
         }
-        const tmp = h_cur;
-        h_cur = h_next;
-        h_next = tmp;
     }
-    @memcpy(cache.h_final[0 .. T * H], h_cur[0 .. T * H]);
-    rmsnormForward(cache.h_final, model.p.norm, cache.normed, T, H, cfg.rms_eps);
+    rmsnormForward(cache.h_final, model.param_view.norm, cache.normed, T, H, cfg.rms_eps);
 }
 
 fn forwardLMHead(model: *Model, cache: *Cache, pool: *Pool, T: usize) void {
     const cfg = model.cfg;
-    gemmNT(pool, cache.logits, cache.normed, model.p.embed, T, cfg.vocab, cfg.hidden, false, 1.0);
+    gemmNT(pool, cache.logits, cache.normed, model.param_view.embed, T, cfg.vocab, cfg.hidden, false, 1.0);
 }
 
 fn forwardModel(model: *Model, cache: *Cache, pool: *Pool, tokens: []const u32, T: usize) void {
@@ -2435,16 +2404,7 @@ fn forwardModel(model: *Model, cache: *Cache, pool: *Pool, tokens: []const u32, 
     forwardLMHead(model, cache, pool, T);
 }
 
-fn backwardBackbone(
-    model: *Model,
-    cache: *Cache,
-    work: *GradWork,
-    pool: *Pool,
-    tokens: []const u32,
-    T: usize,
-    dNormed: []const f32,
-    aux_grad_scale: f32,
-) void {
+fn backwardBackbone(model: *Model, cache: *Cache, pool: *Pool, tokens: []const u32, T: usize, aux_grad_scale: f32) void {
     const cfg = model.cfg;
     const H = cfg.hidden;
     const KV = cfg.kv_dim;
@@ -2452,70 +2412,79 @@ fn backwardBackbone(
     const train_base = model.train_base;
     const empty = @as([]f32, &.{});
 
-    rmsnormBackward(cache.h_final, dNormed, model.p.norm, if (train_base) model.g.norm else empty, work.dH_cur, T, H, cfg.rms_eps);
+    rmsnormBackward(cache.h_final, cache.dNormed, model.param_view.norm, if (train_base) model.grad_view.norm else empty, cache.dH, T, H, cfg.rms_eps);
 
     var li: usize = cfg.layers;
     while (li > 0) {
         li -= 1;
-        const lv = model.p.layers[li];
-        const gl = model.g.layers[li];
+        const lv = model.param_view.layers[li];
+        const gl = if (train_base) model.grad_view.layers[li] else LayerViews.empty();
         const lc = &cache.layers[li];
 
+        // 重算 ln2，用于 MLP 反向；前向没有按层保存它。
+        rmsnormForward(lc.h_mid, lv.post_ln, cache.ln2, T, H, cfg.rms_eps);
         if (cfg.use_moe) {
-            moeBackward(model, lc, work, pool, lv, gl, T, aux_grad_scale);
-            rmsnormBackward(lc.h_mid, work.dLn2, lv.post_ln, if (train_base) gl.post_ln else empty, work.dH_mid, T, H, cfg.rms_eps);
-            for (0..T * H) |idx| work.dH_mid[idx] += work.dH_cur[idx];
+            moeBackward(model, lc, cache, pool, lv, gl, T, aux_grad_scale);
+            rmsnormBackward(lc.h_mid, cache.dLn2, lv.post_ln, if (train_base) gl.post_ln else empty, cache.dH_mid, T, H, cfg.rms_eps);
+            for (0..T * H) |idx| cache.dH_mid[idx] += cache.dH[idx];
         } else {
             const I = cfg.intermediate;
-            linearBwdInput(pool, work.dH_cur, lv.down, work.dAct, T, I, H, false);
-            if (train_base) linearBwdWeight(pool, work.dH_cur, lc.act, gl.down, T, I, H);
+            linearBwdInput(pool, cache.dH, lv.down, cache.dAct, T, I, H, false);
+            for (0..T * I) |idx| cache.act[idx] = silu(lc.gate_pre[idx]) * lc.up[idx];
+            if (train_base) linearBwdWeight(pool, cache.dH, cache.act, gl.down, T, I, H);
             for (0..T * I) |idx| {
                 const g = lc.gate_pre[idx];
                 const u = lc.up[idx];
                 const sig = 1.0 / (1.0 + @exp(-g));
                 const s = g * sig;
                 const dsilu = sig * (1.0 + g * (1.0 - sig));
-                const da = work.dAct[idx];
-                work.dGate[idx] = da * u * dsilu;
-                work.dUp[idx] = da * s;
+                const da = cache.dAct[idx];
+                cache.dGate[idx] = da * u * dsilu;
+                cache.dUp[idx] = da * s;
             }
-            linearBwdInput(pool, work.dGate, lv.gate, work.dLn2, T, H, I, false);
-            if (train_base) linearBwdWeight(pool, work.dGate, lc.ln2, gl.gate, T, H, I);
-            linearBwdInput(pool, work.dUp, lv.up, work.dLn2, T, H, I, true);
-            if (train_base) linearBwdWeight(pool, work.dUp, lc.ln2, gl.up, T, H, I);
-            rmsnormBackward(lc.h_mid, work.dLn2, lv.post_ln, if (train_base) gl.post_ln else empty, work.dH_mid, T, H, cfg.rms_eps);
-            for (0..T * H) |idx| work.dH_mid[idx] += work.dH_cur[idx];
+            linearBwdInput(pool, cache.dGate, lv.gate, cache.dLn2, T, H, I, false);
+            if (train_base) linearBwdWeight(pool, cache.dGate, cache.ln2, gl.gate, T, H, I);
+            linearBwdInput(pool, cache.dUp, lv.up, cache.dLn2, T, H, I, true);
+            if (train_base) linearBwdWeight(pool, cache.dUp, cache.ln2, gl.up, T, H, I);
+            rmsnormBackward(lc.h_mid, cache.dLn2, lv.post_ln, if (train_base) gl.post_ln else empty, cache.dH_mid, T, H, cfg.rms_eps);
+            for (0..T * H) |idx| cache.dH_mid[idx] += cache.dH[idx];
         }
 
         // 注意力分支。
-        linearBwdInputLora(model, pool, li, .o, work.dH_mid, lv.o, work.dAttnConcat, T, H, H, false, lc.attn_concat, lc.lora_o_h, work.lora_dh);
-        if (train_base) linearBwdWeight(pool, work.dH_mid, lc.attn_concat, gl.o, T, H, H);
+        linearBwdInputLora(model, pool, li, .o, cache.dH_mid, lv.o, cache.dAttnConcat, T, H, H, false, lc.attn_concat, cache.lora_h, cache.dLoraH);
+        if (train_base) linearBwdWeight(pool, cache.dH_mid, lc.attn_concat, gl.o, T, H, H);
 
-        attentionBackward(cfg, lc, work, T);
-        ropeBackward(work.dQ_rope, model.cos, model.sin, work.dQ_norm, T, cfg.n_heads, D);
-        ropeBackward(work.dK_rope, model.cos, model.sin, work.dK_norm, T, cfg.n_kv_heads, D);
-        rmsnormBackward(lc.q_pre, work.dQ_norm, lv.q_norm, if (train_base) gl.q_norm else empty, work.dQ_pre, T * cfg.n_heads, D, cfg.rms_eps);
-        rmsnormBackward(lc.k_pre, work.dK_norm, lv.k_norm, if (train_base) gl.k_norm else empty, work.dK_pre, T * cfg.n_kv_heads, D, cfg.rms_eps);
+        // 重算 q_rope / k_rope，再重算注意力概率并反向（共享缓冲在反向时被复用）。
+        rmsnormForward(lc.q_pre, lv.q_norm, cache.q_rope, T * cfg.n_heads, D, cfg.rms_eps);
+        ropeForward(cache.q_rope, model.cos, model.sin, T, cfg.n_heads, D);
+        rmsnormForward(lc.k_pre, lv.k_norm, cache.k_rope, T * cfg.n_kv_heads, D, cfg.rms_eps);
+        ropeForward(cache.k_rope, model.cos, model.sin, T, cfg.n_kv_heads, D);
+        fillAttentionProb(cfg, cache.q_rope, cache.k_rope, cache.attn_p, T);
+        attentionBackward(cfg, lc, cache, T);
 
-        linearBwdInputLora(model, pool, li, .q, work.dQ_pre, lv.q, work.dLn1, T, H, H, false, lc.ln1, lc.lora_q_h, work.lora_dh);
-        if (train_base) linearBwdWeight(pool, work.dQ_pre, lc.ln1, gl.q, T, H, H);
-        linearBwdInputLora(model, pool, li, .k, work.dK_pre, lv.k, work.dLn1, T, H, KV, true, lc.ln1, lc.lora_k_h, work.lora_dh);
-        if (train_base) linearBwdWeight(pool, work.dK_pre, lc.ln1, gl.k, T, H, KV);
-        linearBwdInputLora(model, pool, li, .v, work.dV_pre, lv.v, work.dLn1, T, H, KV, true, lc.ln1, lc.lora_v_h, work.lora_dh);
-        if (train_base) linearBwdWeight(pool, work.dV_pre, lc.ln1, gl.v, T, H, KV);
+        ropeBackward(cache.dQ_rope, model.cos, model.sin, cache.dQ_rope, T, cfg.n_heads, D);
+        ropeBackward(cache.dK_rope, model.cos, model.sin, cache.dK_rope, T, cfg.n_kv_heads, D);
+        rmsnormBackward(lc.q_pre, cache.dQ_rope, lv.q_norm, if (train_base) gl.q_norm else empty, cache.dQ_pre, T * cfg.n_heads, D, cfg.rms_eps);
+        rmsnormBackward(lc.k_pre, cache.dK_rope, lv.k_norm, if (train_base) gl.k_norm else empty, cache.dK_pre, T * cfg.n_kv_heads, D, cfg.rms_eps);
 
-        rmsnormBackward(lc.h_in, work.dLn1, lv.in_ln, if (train_base) gl.in_ln else empty, work.dH_in, T, H, cfg.rms_eps);
-        for (0..T * H) |idx| work.dH_in[idx] += work.dH_mid[idx];
-        const tmp = work.dH_cur;
-        work.dH_cur = work.dH_in;
-        work.dH_in = tmp;
+        // 重算 ln1，供 q/k/v 投影反向使用。
+        rmsnormForward(lc.h_in, lv.in_ln, cache.ln1, T, H, cfg.rms_eps);
+        linearBwdInputLora(model, pool, li, .q, cache.dQ_pre, lv.q, cache.dLn1, T, H, H, false, cache.ln1, cache.lora_h, cache.dLoraH);
+        if (train_base) linearBwdWeight(pool, cache.dQ_pre, cache.ln1, gl.q, T, H, H);
+        linearBwdInputLora(model, pool, li, .k, cache.dK_pre, lv.k, cache.dLn1, T, H, KV, true, cache.ln1, cache.lora_h, cache.dLoraH);
+        if (train_base) linearBwdWeight(pool, cache.dK_pre, cache.ln1, gl.k, T, H, KV);
+        linearBwdInputLora(model, pool, li, .v, cache.dV, lv.v, cache.dLn1, T, H, KV, true, cache.ln1, cache.lora_h, cache.dLoraH);
+        if (train_base) linearBwdWeight(pool, cache.dV, cache.ln1, gl.v, T, H, KV);
+
+        rmsnormBackward(lc.h_in, cache.dLn1, lv.in_ln, if (train_base) gl.in_ln else empty, cache.dH, T, H, cfg.rms_eps);
+        for (0..T * H) |idx| cache.dH[idx] += cache.dH_mid[idx];
     }
 
     if (train_base) {
         for (0..T) |t| {
             const tok_idx = tokens[t];
-            const gbase = model.g.embed[tok_idx * H ..][0..H];
-            const dbase = work.dH_cur[t * H ..][0..H];
+            const gbase = model.grad_view.embed[tok_idx * H ..][0..H];
+            const dbase = cache.dH[t * H ..][0..H];
             for (0..H) |i| gbase[i] += dbase[i];
         }
     }
@@ -2524,7 +2493,6 @@ fn backwardBackbone(
 fn backwardModel(
     model: *Model,
     cache: *Cache,
-    work: *GradWork,
     pool: *Pool,
     tokens: []const u32,
     T: usize,
@@ -2533,21 +2501,11 @@ fn backwardModel(
     const cfg = model.cfg;
     const H = cfg.hidden;
     const V = cfg.vocab;
-    linearBwdInput(pool, cache.logits, model.p.embed, work.dNormed, T, H, V, false);
-    if (model.train_base) linearBwdWeight(pool, cache.logits, cache.normed, model.g.embed, T, H, V);
-    backwardBackbone(model, cache, work, pool, tokens, T, work.dNormed, aux_grad_scale);
+    linearBwdInput(pool, cache.logits, model.param_view.embed, cache.dNormed, T, H, V, false);
+    if (model.train_base) linearBwdWeight(pool, cache.logits, cache.normed, model.grad_view.embed, T, H, V);
+    backwardBackbone(model, cache, pool, tokens, T, aux_grad_scale);
 }
 
-/// 交叉熵（CE，Cross-Entropy）损失与梯度，原地改写 logits。
-///
-/// 对每个有效目标 token（由 labels[t] 给出）：
-///   CE = -log p(target) = -log softmax(logits)[target]
-/// 对 logits 的梯度（softmax 雅可比矩阵作用后）：
-///   dCE/dlogits = softmax(logits) - onehot(target)
-/// 函数先原地计算 exp(logits - max) / sum 得到 softmax 概率，
-/// 再乘以 grad_scale，并在 target 位置减去 grad_scale；
-/// 结果写回 logits，供 backwardModel 当作 dLogits 使用。
-/// labels[t] < 0 的位置表示 padding 或被 mask 的 token，梯度置零。
 fn ceLossAndGrad(logits: []f32, labels: []const i32, T: usize, V: usize, grad_scale: f32) f64 {
     var loss_sum: f64 = 0;
     for (1..T) |t| {
@@ -2589,7 +2547,6 @@ const TrainStepLoss = struct {
 fn forwardBackward(
     model: *Model,
     cache: *Cache,
-    work: *GradWork,
     pool: *Pool,
     tokens: []const u32,
     labels: []const i32,
@@ -2601,7 +2558,7 @@ fn forwardBackward(
     forwardLMHead(model, cache, pool, T);
     const ce_sum = ceLossAndGrad(cache.logits, labels, T, model.cfg.vocab, ce_grad_scale);
     const aux = cache.aux_loss;
-    backwardModel(model, cache, work, pool, tokens, T, aux_grad_scale);
+    backwardModel(model, cache, pool, tokens, T, aux_grad_scale);
     return .{ .ce_sum = ce_sum, .aux_loss = aux };
 }
 
@@ -2648,7 +2605,7 @@ fn adamwStep(model: *Model, lr: f32, weight_decay: f32) void {
     adamwUpdate(model.params, model.grads, model.adam_m, model.adam_v, model.adam_step, lr, weight_decay);
 }
 
-fn adamwStepLora(lora: *LoraState, lr: f32, weight_decay: f32) void {
+fn adamwStepLora(lora: *Lora, lr: f32, weight_decay: f32) void {
     lora.step += 1;
     adamwUpdate(lora.params, lora.grads, lora.m, lora.v, lora.step, lr, weight_decay);
 }
@@ -2812,7 +2769,7 @@ fn writeResumeFile(io: Io, alloc: Allocator, path: []const u8, model: *const Mod
 }
 
 fn writeLoraFile(io: Io, alloc: Allocator, path: []const u8, model: *const Model) !void {
-    const lora = model.lora orelse return error.NoLoraState;
+    const lora = model.lora orelse return error.NoLora;
     const header = try encodeHeader(alloc, ckpt_magic_lora, model.cfg, @intCast(lora.params.len));
     defer alloc.free(header);
     const f = try Io.Dir.cwd().createFile(io, path, .{});
@@ -2822,7 +2779,7 @@ fn writeLoraFile(io: Io, alloc: Allocator, path: []const u8, model: *const Model
 }
 
 fn writeLoraResumeFile(io: Io, alloc: Allocator, path: []const u8, model: *const Model, epoch: usize, step_in_epoch: usize) !void {
-    const lora = model.lora orelse return error.NoLoraState;
+    const lora = model.lora orelse return error.NoLora;
     const header = try encodeHeader(alloc, ckpt_magic_lora_resume, model.cfg, @intCast(lora.params.len));
     defer alloc.free(header);
     const f = try Io.Dir.cwd().createFile(io, path, .{});
@@ -2883,7 +2840,7 @@ fn loadResumeFile(io: Io, path: []const u8, model: *Model, epoch: *usize, step_i
 }
 
 fn loadLoraFile(io: Io, path: []const u8, model: *Model) !void {
-    const lora = model.lora orelse return error.NoLoraState;
+    const lora = model.lora orelse return error.NoLora;
     var lc = try mapCheckpoint(io, path, ckpt_magic_lora);
     defer lc.mm.destroy(io);
     if (!cfgCompatibleBase(lc.header.cfg, model.cfg)) return error.CheckpointConfigMismatch;
@@ -2894,7 +2851,7 @@ fn loadLoraFile(io: Io, path: []const u8, model: *Model) !void {
 }
 
 fn loadLoraResumeFile(io: Io, path: []const u8, model: *Model, epoch: *usize, step_in_epoch: *usize) !void {
-    const lora = model.lora orelse return error.NoLoraState;
+    const lora = model.lora orelse return error.NoLora;
     var lc = try mapCheckpoint(io, path, ckpt_magic_lora_resume);
     defer lc.mm.destroy(io);
     if (!cfgCompatibleBase(lc.header.cfg, model.cfg)) return error.CheckpointConfigMismatch;
@@ -3497,7 +3454,7 @@ fn cosineSchedLr(update_index: usize, total_steps: usize, base_lr: f32) f32 {
 // ============================================================================
 
 /// 监督训练和 DPO 共用的初始化结果：checkpoint 路径、续训状态、
-/// 线程池、mmap 数据集、激活缓存、梯度缓冲、样本预处理和打乱后的索引。
+/// 线程池、mmap 数据集、激活缓存、样本预处理和打乱后的索引。
 const ModeSetup = struct {
     io: Io,
     cfg: Config,
@@ -3508,7 +3465,6 @@ const ModeSetup = struct {
     pool: *Pool,
     dataset: Dataset,
     cache: Cache,
-    work: GradWork,
     prep: SamplePrep,
     indices: []u32,
     iters: usize,
@@ -3544,7 +3500,6 @@ const ModeSetup = struct {
         logPrint(io, "Dataset samples: {d}, threads: {d}\n", .{ dataset.lines.len, pool.n_threads });
 
         const cache = try Cache.init(alloc, cfg);
-        const work = try GradWork.init(alloc, cfg);
         const prep = try SamplePrep.init(alloc, tok, args, args.seed);
         const indices = try alloc.alloc(u32, dataset.lines.len);
         for (indices, 0..) |*v, i| v.* = @intCast(i);
@@ -3560,7 +3515,6 @@ const ModeSetup = struct {
             .pool = pool,
             .dataset = dataset,
             .cache = cache,
-            .work = work,
             .prep = prep,
             .indices = indices,
             .iters = iters,
@@ -3637,7 +3591,6 @@ fn runSupervised(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokeniz
                     const res = forwardBackward(
                         model,
                         &setup.cache,
-                        &setup.work,
                         pool,
                         batch.samples[bi].tokens,
                         batch.samples[bi].labels,
@@ -3813,13 +3766,13 @@ fn runDPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
                 forwardModel(model, &setup.cache, pool, p.xc, T);
                 const aux_c = setup.cache.aux_loss;
                 prepareDpoLogitGrads(setup.cache.logits, p.yc, p.mc, grad_c, T, V);
-                backwardModel(model, &setup.cache, &setup.work, pool, p.xc, T, aux_scale);
+                backwardModel(model, &setup.cache, pool, p.xc, T, aux_scale);
                 aux_sum += aux_c;
 
                 forwardModel(model, &setup.cache, pool, p.xr, T);
                 const aux_r = setup.cache.aux_loss;
                 prepareDpoLogitGrads(setup.cache.logits, p.yr, p.mr, grad_r, T, V);
-                backwardModel(model, &setup.cache, &setup.work, pool, p.xr, T, aux_scale);
+                backwardModel(model, &setup.cache, pool, p.xr, T, aux_scale);
                 aux_sum += aux_r;
             }
             const dpo_loss_val = dpo_loss_sum / @as(f64, @floatFromInt(n_pairs));
@@ -3933,7 +3886,6 @@ const RLContext = struct {
     cfg: Config,
     pool: *Pool,
     cache: *Cache,
-    work: *GradWork,
     prep: *SamplePrep,
     sorter: []TokenScore,
     decode_buf: std.ArrayList(u8) = .empty,
@@ -4154,7 +4106,6 @@ fn runGRPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mo
     defer dataset.mm.destroy(io);
     if (dataset.lines.len == 0) die(io, "dataset is empty: {s}", .{args.data_path});
     var cache = try Cache.init(alloc, cfg);
-    var work = try GradWork.init(alloc, cfg);
     var prep = try SamplePrep.init(alloc, tok, args, args.seed);
     const sorter = try alloc.alloc(TokenScore, V);
     var ctx = RLContext{
@@ -4165,7 +4116,6 @@ fn runGRPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mo
         .cfg = cfg,
         .pool = pool,
         .cache = &cache,
-        .work = &work,
         .prep = &prep,
         .sorter = sorter,
     };
@@ -4328,7 +4278,7 @@ fn runGRPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mo
                     row[target] += g;
                 }
                 policy_loss_sum += seq_loss_sum / @as(f64, @floatFromInt(C));
-                backwardModel(model, &cache, &work, pool, seq.tokens[0..T], T, aux_scale);
+                backwardModel(model, &cache, pool, seq.tokens[0..T], T, aux_scale);
             }
             const policy_loss_val = policy_loss_sum / @as(f64, @floatFromInt(n_seq));
             const aux_avg = aux_sum / @as(f64, @floatFromInt(n_seq));
@@ -4379,9 +4329,12 @@ const Critic = struct {
     mvb: []f32,
     vvw: []f32,
     vvb: []f32,
+    normed2: []f32, // [T, H] critic 第二次 norm 输出
+    values: []f32, // [T] critic 输出值
 
     fn init(alloc: Allocator, actor: *const Model, seed: u64) !Critic {
         const H = actor.cfg.hidden;
+        const T = actor.cfg.max_seq;
         const m = try Model.cloneForTrain(alloc, actor);
         const vw = try alloc.alloc(f32, H);
         const vb = try alloc.alloc(f32, 1);
@@ -4391,6 +4344,8 @@ const Critic = struct {
         const mvb = try alloc.alloc(f32, 1);
         const vvw = try alloc.alloc(f32, H);
         const vvb = try alloc.alloc(f32, 1);
+        const normed2 = try alloc.alloc(f32, T * H);
+        const values = try alloc.alloc(f32, T);
         @memset(gvw, 0);
         @memset(gvb, 0);
         @memset(mvw, 0);
@@ -4412,6 +4367,8 @@ const Critic = struct {
             .mvb = mvb,
             .vvw = vvw,
             .vvb = vvb,
+            .normed2 = normed2,
+            .values = values,
         };
     }
 };
@@ -4420,34 +4377,34 @@ fn criticForward(critic: *Critic, cache: *Cache, pool: *Pool, tokens: []const u3
     const cfg = critic.model.cfg;
     const H = cfg.hidden;
     forwardBackbone(&critic.model, cache, pool, tokens, T);
-    rmsnormForward(cache.normed, critic.model.p.norm, cache.normed2, T, H, cfg.rms_eps);
+    rmsnormForward(cache.normed, critic.model.param_view.norm, critic.normed2, T, H, cfg.rms_eps);
     for (0..T) |t| {
-        const row = cache.normed2[t * H ..][0..H];
+        const row = critic.normed2[t * H ..][0..H];
         var v: f32 = critic.vb[0];
         for (0..H) |i| v += row[i] * critic.vw[i];
-        cache.values[t] = v;
+        critic.values[t] = v;
     }
 }
 
-fn criticBackward(critic: *Critic, cache: *Cache, work: *GradWork, pool: *Pool, tokens: []const u32, T: usize, dValues: []const f32) void {
+fn criticBackward(critic: *Critic, cache: *Cache, pool: *Pool, tokens: []const u32, T: usize, dValues: []const f32) void {
     const cfg = critic.model.cfg;
     const H = cfg.hidden;
-    @memset(work.dH_tmp[0 .. T * H], 0);
+    @memset(cache.dH_mid[0 .. T * H], 0);
     var db: f32 = 0;
     for (0..T) |t| {
         const dv = dValues[t];
         if (dv == 0) continue;
         db += dv;
-        const n2 = cache.normed2[t * H ..][0..H];
-        const dy = work.dH_tmp[t * H ..][0..H];
+        const n2 = critic.normed2[t * H ..][0..H];
+        const dy = cache.dH_mid[t * H ..][0..H];
         for (0..H) |i| {
             critic.gvw[i] += dv * n2[i];
             dy[i] = dv * critic.vw[i];
         }
     }
     critic.gvb[0] += db;
-    rmsnormBackward(cache.normed, work.dH_tmp, critic.model.p.norm, critic.model.g.norm, work.dNormed, T, H, cfg.rms_eps);
-    backwardBackbone(&critic.model, cache, work, pool, tokens, T, work.dNormed, 0.0);
+    rmsnormBackward(cache.normed, cache.dH_mid, critic.model.param_view.norm, critic.model.grad_view.norm, cache.dNormed, T, H, cfg.rms_eps);
+    backwardBackbone(&critic.model, cache, pool, tokens, T, 0.0);
 }
 
 fn zeroCriticGrads(critic: *Critic) void {
@@ -4586,7 +4543,6 @@ fn runPPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
     defer dataset.mm.destroy(io);
     if (dataset.lines.len == 0) die(io, "dataset is empty: {s}", .{args.data_path});
     var cache = try Cache.init(alloc, cfg);
-    var work = try GradWork.init(alloc, cfg);
     var prep = try SamplePrep.init(alloc, tok, args, args.seed);
     const sorter = try alloc.alloc(TokenScore, V);
     var ctx = RLContext{
@@ -4597,7 +4553,6 @@ fn runPPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
         .cfg = cfg,
         .pool = pool,
         .cache = &cache,
-        .work = &work,
         .prep = &prep,
         .sorter = sorter,
     };
@@ -4661,7 +4616,7 @@ fn runPPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
                 len_sum += @floatFromInt(C);
                 if (C == 0) continue;
                 criticForward(&critic, &cache, pool, seq.tokens[0..T], T);
-                for (0..C) |r| seq.old_values[r] = cache.values[P - 1 + r];
+                for (0..C) |r| seq.old_values[r] = critic.values[P - 1 + r];
                 forwardModel(&ref_model, &cache, pool, seq.tokens[0..T], T);
                 for (0..C) |r| {
                     const row = cache.logits[(P - 1 + r) * V ..][0..V];
@@ -4806,12 +4761,12 @@ fn runPPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
                             for (row) |*x| x.* *= mul;
                             row[target] += g;
                         }
-                        backwardModel(model, &cache, &work, pool, seq.tokens[0..T], T, aux_scale);
+                        backwardModel(model, &cache, pool, seq.tokens[0..T], T, aux_scale);
 
                         criticForward(&critic, &cache, pool, seq.tokens[0..T], T);
-                        @memset(work.dp_buf[0..T], 0);
+                        @memset(cache.dp_buf[0..T], 0);
                         for (0..C) |r| {
-                            const v = cache.values[P - 1 + r];
+                            const v = critic.values[P - 1 + r];
                             const ret = seq.token_ret[r];
                             const old_v = seq.old_values[r];
                             const a_err = v - ret;
@@ -4829,9 +4784,9 @@ fn runPPO(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, mod
                                 value_token_sum += 0.5 * @as(f64, b2);
                                 dv = if (v >= lo and v <= hi) b_err else 0;
                             }
-                            work.dp_buf[P - 1 + r] = args.vf_coef * token_weight * dv;
+                            cache.dp_buf[P - 1 + r] = args.vf_coef * token_weight * dv;
                         }
-                        criticBackward(&critic, &cache, &work, pool, seq.tokens[0..T], T, work.dp_buf[0..T]);
+                        criticBackward(&critic, &cache, pool, seq.tokens[0..T], T, cache.dp_buf[0..T]);
                     }
                     if (mb_tokens > 0) {
                         policy_loss_sum += policy_token_sum / @as(f64, @floatFromInt(mb_tokens));
@@ -6062,7 +6017,6 @@ fn runAgent(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, m
     defer dataset.mm.destroy(io);
     if (dataset.lines.len == 0) die(io, "dataset is empty: {s}", .{args.data_path});
     var cache = try Cache.init(alloc, cfg);
-    var work = try GradWork.init(alloc, cfg);
     var prep = try SamplePrep.init(alloc, tok, args, args.seed);
     const sorter = try alloc.alloc(TokenScore, V);
     var ctx = RLContext{
@@ -6073,7 +6027,6 @@ fn runAgent(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, m
         .cfg = cfg,
         .pool = pool,
         .cache = &cache,
-        .work = &work,
         .prep = &prep,
         .sorter = sorter,
     };
@@ -6283,7 +6236,7 @@ fn runAgent(init: std.process.Init, alloc: Allocator, io: Io, tok: *Tokenizer, m
                     row[target] += g;
                 }
                 policy_loss_sum += seq_loss_sum / @as(f64, @floatFromInt(seq_counts[si2]));
-                backwardModel(model, &cache, &work, pool, scratch_tokens[0..L], L, aux_scale);
+                backwardModel(model, &cache, pool, scratch_tokens[0..L], L, aux_scale);
             }
 
             const policy_loss_val = if (valid_seq_count > 0) policy_loss_sum / @as(f64, @floatFromInt(valid_seq_count)) else 0.0;
@@ -6419,7 +6372,6 @@ fn forwardBackwardDistill(
     teacher: *Model,
     scache: *Cache,
     tcache: *Cache,
-    work: *GradWork,
     pool: *Pool,
     tokens: []const u32,
     labels: []const i32,
@@ -6448,7 +6400,7 @@ fn forwardBackwardDistill(
         distill_scale,
         temp,
     );
-    backwardModel(student, scache, work, pool, tokens, T, aux_scale);
+    backwardModel(student, scache, pool, tokens, T, aux_scale);
     return .{ .ce_sum = res.ce_sum, .kl_sum = res.kl_sum, .aux_loss = aux };
 }
 
@@ -6506,8 +6458,7 @@ fn runDistill(init: std.process.Init, alloc: Allocator, io: Io, tok: *const Toke
     defer dataset.mm.destroy(io);
     if (dataset.lines.len == 0) die(io, "dataset is empty: {s}", .{args.data_path});
     var scache = try Cache.init(alloc, student_cfg);
-    var tcache = try Cache.init(alloc, teacher_cfg);
-    var work = try GradWork.init(alloc, student_cfg);
+    var tcache = try Cache.initForwardOnly(alloc, teacher_cfg);
     var prep = try SamplePrep.init(alloc, @constCast(tok), args, args.seed);
     var batch = try Batch.init(alloc, args.batch_size, student_cfg.max_seq);
     const p_buf = try alloc.alloc(f32, V_s);
@@ -6566,7 +6517,6 @@ fn runDistill(init: std.process.Init, alloc: Allocator, io: Io, tok: *const Toke
                         &teacher,
                         &scache,
                         &tcache,
-                        &work,
                         pool,
                         batch.samples[bi].tokens,
                         batch.samples[bi].labels,
@@ -7168,7 +7118,10 @@ fn runTrain(init: std.process.Init) !void {
         cfg.hidden, cfg.layers, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.intermediate, cfg.use_moe, cfg.vocab, cfg.max_seq,
     });
 
-    var model = try Model.init(alloc, cfg, args.seed);
+    var model = if (args.mode == .lora)
+        try Model.initParamsOnly(alloc, cfg, args.seed)
+    else
+        try Model.init(alloc, cfg, args.seed);
     logPrint(io, "Model Params: {d:.3}M\n", .{@as(f64, @floatFromInt(model.params.len)) / 1e6});
 
     if (!std.mem.eql(u8, args.from_weight, "none")) {

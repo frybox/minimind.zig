@@ -220,9 +220,9 @@ zig build-exe train.zig -O ReleaseFast -femit-bin=train
 
 1. `Tokenizer`：ByteLevel BPE 加载、`pretokenizeRange`、`bpePiece`、`decodeInto`；`BpeTrainer` / `runTokenizerTrain` 负责从 JSONL 训练并导出 tokenizer。
 2. `gemmNT` / `gemmNN` / `gemmTN`：前向、反向对输入、反向对权重三个矩阵乘内核（带 `scale` 支持 LoRA / 梯度缩放）。
-3. `Layout` / `Model`：dense 与 MoE 参数布局、初始化、`cloneForRef` / `cloneForTrain` / `initInference`、`LoraState`。
+3. `ModelView` / `Model` / `Lora` / `LoraView`：dense 与 MoE 参数布局、初始化、`cloneForRef` / `cloneForTrain` / `initParamsOnly` / `initInference`；`ModelView` 是参数/梯度视图，`LoraView` 是 LoRA 参数/梯度/Adam 视图。
 4. `moeForward` / `moeBackward`：top-1 路由、expert 前反向、straight-through top1 权重梯度与 aux loss（注意参考实现中 top1 使用 `gate(x.detach())`，只向 router 权重传梯度，不向 router 输入传）。
-5. `forwardBackbone` / `forwardModel` / `backwardModel`：逐层前向与反向；`forwardBackward` 供 pretrain/sft/lora 使用；`ceAndDistillLossAndGrad` / `forwardBackwardDistill` 供蒸馏使用。
+5. `Cache`：统一保存前向激活（按层）与反向激活梯度（全局复用）；`forwardBackbone` / `forwardModel` / `backwardModel` 在其中读写；前向临时缓冲（`q_rope`、`k_rope`、`attn_p`、`ln1`、`ln2`、`act`）在反向时按需重算，避免按层保存。`ceAndDistillLossAndGrad` / `forwardBackwardDistill` 供蒸馏使用。
 6. `Critic` + `criticForward` / `criticBackward`：PPO critic（复用 backbone + 二次 RMSNorm + value head）。
 7. `adamwUpdate` / `adamwStep` / `adamwStepLora` / `adamwStepCritic`：优化器。
 8. `writeModelFile` / `writeResumeFile` / `writeLoraFile` / `writeLoraResumeFile` / `writePpoResumeFile`：checkpoint（88 字节小端头部 + 扁平 float32 参数）。
